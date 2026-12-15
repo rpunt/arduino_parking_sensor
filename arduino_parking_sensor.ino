@@ -77,14 +77,8 @@ Adafruit_NeoPixel pixelShield = Adafruit_NeoPixel((LED_COLUMNS * LED_ROWS), LED_
 
 NewPing sonar = NewPing(TRIGGER_PIN, ECHO_PIN, MAX_DISTANCE);
 
-// time-of-flight measurement from the rangefinder
-int duration = 0;
-// distance in CM as calculated from the rangefinder
-int distance = 0;
 // number of pings to measure for the input smoother
-int iterations = 5;
-// the number of pixels per row to fill when presented as a bar graph
-int columnHeight = 0;
+const int iterations = 5;
 
 void setup() {
 #ifdef DEBUG
@@ -103,8 +97,12 @@ void setup() {
 
 void loop() {
   delay(PING_DELAY);
-  duration = sonar.ping_median(iterations); // get time-of-flight measurements from the sensor
-  distance = sonar.convert_cm(duration);    // convert duration measurement to CM
+  // ping_median's echo time is bounded well under 16 bits (~29ms even at
+  // NewPing's 500cm ceiling), so unsigned int holds it without truncation and
+  // matches convert_cm's parameter type. unsigned (vs the original int) also
+  // avoids a sign-flip on large readings.
+  unsigned int duration = sonar.ping_median(iterations); // get time-of-flight measurements from the sensor
+  int distance = sonar.convert_cm(duration);             // convert duration measurement to CM
   #ifdef DEBUG
   distance = DEBUG_DISTANCE;
   #endif
@@ -113,6 +111,7 @@ void loop() {
 
   if (inRange(distance, SHUTOFF_DISTANCE, MAX_DISTANCE)) {
     if (inRange(distance, STOP_DISTANCE, MAX_DISTANCE)) {
+      int columnHeight = 0; // number of pixels per row to fill when presented as a bar graph
       if (distance >= GREEN_DISTANCE) {
         columnHeight = columnFill(distance, GREEN_RANGE, GREEN_DISTANCE);
         light_led(GREEN, columnHeight);
@@ -141,13 +140,24 @@ void loop() {
   Colors    : from enum color
   Brightness: 1-255
 */
-void light_led(int color, int columnHeight) {
+void light_led(int ledColor, int fillHeight) {
+  // nothing changed since the last frame: skip the redraw and the
+  // interrupt-blocking show() call
+  static int lastColor = -1;
+  static int lastHeight = -1;
+  if (ledColor == lastColor && fillHeight == lastHeight) {
+    return;
+  }
+  lastColor = ledColor;
+  lastHeight = fillHeight;
+
   int r = 0; int g = 0; int b = 0;
 
-  // increase brightness as we get closer to stopping
-  int brightness = color * 5;
+  // increase brightness as we get closer to stopping. Kept deliberately dim
+  // (max 15/255, at RED) so the shield doesn't blind the driver.
+  int brightness = ledColor * 5;
 
-  switch (color) {
+  switch (ledColor) {
     case GREEN:
       g = brightness;
       break;
@@ -162,13 +172,17 @@ void light_led(int color, int columnHeight) {
       break;
   }
 
+  // pack the colors once instead of recomputing them for every pixel
+  uint32_t onColor  = pixelShield.Color(r, g, b);
+  uint32_t offColor = pixelShield.Color(0, 0, 0);
+
   for (int x = 0; x < LED_ROWS; x++) {
     for (int y = 0; y < LED_COLUMNS; y++) {
       int pixel = (x * LED_COLUMNS) + y;
-      if (y < columnHeight) {
-        pixelShield.setPixelColor(pixel, pixelShield.Color(r, g, b));
+      if (y < fillHeight) {
+        pixelShield.setPixelColor(pixel, onColor);
       } else {
-        pixelShield.setPixelColor(pixel, pixelShield.Color(0, 0, 0));
+        pixelShield.setPixelColor(pixel, offColor);
       }
     }
   }
@@ -192,6 +206,11 @@ void led_off() {
   Object distance from rangefinder, Size of range for color, Minimum distance for color
 */
 int columnFill(int objectDistance, int range, int colorDistance) {
+  // guard against a zero- or negative-width range, which is possible if the
+  // distance constants above are retuned; avoids a divide-by-zero below
+  if (range <= 0) {
+    return 1;
+  }
   // figure out how far into the color's range we have traveled
   int rangeConsumed = objectDistance - (colorDistance + range);
   /*
